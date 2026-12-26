@@ -83,6 +83,7 @@ typedef struct {
 } Chan;
 
 static Chan ch[4];
+static uint32_t restart_count[4];   /* DMA restarts of each channel, ever */
 
 /* tick log: every tick's channel registers and every DMA restart, so a seek can rebuild Paula at any tempo */
 typedef struct { uint32_t lc[4]; uint16_t len[4]; uint16_t per[4]; } TickRegs;
@@ -120,6 +121,7 @@ static void update_dma(void) {
         int on = (dmacon & 0x200) && (dmacon & (1u << i));
         if (on && !c->on) {           /* DMA switched on: restart from LC/LEN */
             if (log_on) log_restart(i, c->lc, c->len);
+            restart_count[i]++;
             if (declick) {
                 c->fade_val = c->out * c->gain;
                 c->fade_gain = 1.f;
@@ -469,6 +471,8 @@ static int      filter_model = 1;   /* 0: none, 1: A500 (fixed RC + LED filter) 
 static double cpu_acc = 0, paula_acc = 0;
 static int    cia_rem = 0;
 static int    cpu_over = 0;
+/* Set by a tick that never came back, in a damaged module: no more ticks until a snapshot or a program is loaded. */
+static int    lost = 0;
 static int    external_clock = 0;   /* 1: the host fires the ticks with ust_tick, CIA-B and the CPU stand still */
 
 /* mixer: per channel left and right gains ramping to their targets, off = Paula's hard L R R L */
@@ -520,6 +524,7 @@ EXPORT void ust_init(double sample_rate) {
     memset(&ciab, 0, sizeof ciab);
     ciaa_pra = 0;
     cpu_acc = paula_acc = 0; cia_rem = 0; cpu_over = 0;
+    lost = 0;
     setup_filters();
 
     /* fake jump tables: every LVO entry is an RTS in case the hook misses */
@@ -531,6 +536,7 @@ EXPORT void ust_init(double sample_rate) {
 
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);
     m68k_init();
+    for (int r = M68K_REG_D0; r <= M68K_REG_A7; r++) m68k_set_reg((m68k_register_t)r, 0);
     m68k_set_instr_hook_callback(instr_hook);
     wr32(0, STACK_TOP);            /* reset SSP */
     wr32(4, IDLE_ADDR);            /* reset PC */
@@ -596,11 +602,11 @@ static int load_module(const uint8_t *m, uint32_t len, uint32_t slots) {
      * entry claims the slots meanwhile */
     const uint8_t first = ram[PT_MODULE + 952];
     if (slots > count) ram[PT_MODULE + 952] = (uint8_t)(slots - 1);
-    call_sub(pt + G_INIT, 4000000);            /* mt_init (falls through mt_end) */
+    const int failed = call_sub(pt + G_INIT, 4000000); /* mt_init (falls through mt_end) */
     ram[PT_MODULE + 952] = first;
     journal_reset(PT_MODULE, PT_MODULE + ram_len);
     go_idle();
-    return 0;
+    return failed;
 }
 
 EXPORT int ust_load_module(const uint8_t *m, uint32_t len) { return load_module(m, len, 0); }
@@ -636,16 +642,20 @@ static int tick_speed(void) {
     return speed > 0 ? speed : 6;
 }
 
+EXPORT int ust_lost(void) { return lost; }
+
 /* Run the routine's tick interrupt once, to completion, right now. Returns the 68000 cycles spent. */
 static double fire_tick(void) {
+    if (lost) return 0;
     double cycles = 0;
     ciab.icr_flags |= 1;
     ciab.irq = 1;
     intreq |= 0x2000;
     m68k_set_irq(6);
-    for (int guard = 0; guard < 1000; guard++) {
+    lost = 1;
+    for (int guard = 0; lost && guard < 1000; guard++) {
         cycles += m68k_execute(200);
-        if (!ciab.irq && !(intreq & 0x2000) && m68k_get_reg(NULL, M68K_REG_PC) == IDLE_ADDR) break;
+        if (!ciab.irq && !(intreq & 0x2000) && m68k_get_reg(NULL, M68K_REG_PC) == IDLE_ADDR) lost = 0;
     }
     if (log_on) log_tick();
     return cycles;
@@ -743,7 +753,7 @@ EXPORT void ust_tick(void) {
 /* Replay `ticks` ticks silently, Paula's DMA moved on by `paula_clocks_per_tick` after each, the last one only by `last`
  * of it. Returns the CPU cycles. */
 EXPORT double ust_skip_ticks(int ticks, double paula_clocks_per_tick, double last) {
-    if (!pt || !playing) return 0;
+    if (!pt || !playing || lost) return 0;
     settle();
     double cycles = 0;
     for (int t = 0; t < ticks; t++) {
@@ -804,7 +814,24 @@ EXPORT void ust_snapshot_load(const uint8_t *source) {
     go_idle();
     playing = 1;
     cpu_over = 0;
+    lost = 0;
 }
+
+/* Whether everything the routine works with is the same in two snapshots. Where Paula is in a sample is left out. */
+EXPORT int ust_snapshot_same(const uint8_t *a, const uint8_t *b) {
+    const uint32_t hunk = pt_end - pt, size = ust_snapshot_size();
+    if (memcmp(a, b, hunk) != 0 || memcmp(a + hunk + sizeof ch, b + hunk + sizeof ch, size - hunk - sizeof ch) != 0) return 0;
+    Chan ca[4], cb[4];
+    memcpy(ca, a + hunk, sizeof ca);
+    memcpy(cb, b + hunk, sizeof cb);
+    for (int i = 0; i < 4; i++) {
+        if (ca[i].lc != cb[i].lc || ca[i].len != cb[i].len || ca[i].per != cb[i].per || ca[i].vol != cb[i].vol || ca[i].on != cb[i].on) return 0;
+    }
+    return 1;
+}
+
+/* Channel `c`'s DMA restarts so far. */
+EXPORT uint32_t ust_chan_restarts(int c) { return restart_count[c & 3]; }
 
 /* Mix channel `c` with `left` and `right` gains, reached linearly over `ramp` frames. The first call turns the mixer on,
  * starting from Paula's hard L R R L. */

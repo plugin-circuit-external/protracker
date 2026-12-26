@@ -45,17 +45,26 @@ extern int ust_row(void);
 extern void ust_log(int on);
 extern uint32_t ust_log_ticks(void);
 extern void ust_log_truncate(uint32_t count, int on);
+extern int ust_snapshot_same(const uint8_t *a, const uint8_t *b);
+extern uint32_t ust_chan_restarts(int c);
+extern int ust_lost(void);
 extern int ust_paula_rebuild(uint32_t count, double paula_clocks_per_beat, double last, const double *beats);
 
 #define ROWS_PER_BEAT 4.0
 #define SNAPSHOT_TICKS 128
 #define MAX_SNAPSHOT_TICKS (1 << 17)
+// what a pass may take, else a damaged module runs for a minute: the original's 130 modules need at most 6200 cycles a
+// tick on average and 6.7e8 altogether
+#define PASS_CYCLES_PER_TICK 12000.0
+#define PASS_CYCLES_FREE 2.0e7
+#define PASS_CYCLES_MAX 1.0e9
 #define NOMINAL_BPM 125.0
 #define JUMP_TOLERANCE_BEATS 1.0e-3
 #define STATE_MAGIC 0x43575450u // "PTWC"
 #define STATE_VERSION 2u
 #define STATE_MAX_BYTES (4u << 20)
 #define MODULE_MAX_BYTES 0x170000u
+#define RENDER_FRAMES 4096u // what ust_render does at once
 #define OUT_EVENTS 256
 #define MACHINE_EDITS 64
 #define TABLE_BYTES 130 // song length, restart and the 128 positions from byte 950 of the module
@@ -102,17 +111,22 @@ typedef struct {uint16_t type; clap_id id; double value;} OutEvent;
 enum {CUT_POSITION, CUT_POSITIONS_FROM, CUT_PATTERNS};
 
 // an edit for the machine: bytes at an offset of the module and where the song changed
-typedef struct {uint32_t offset, length; uint8_t bytes[TABLE_BYTES]; int cut, value; uint8_t patterns[16];} MachineEdit;
+typedef struct {uint32_t offset, length; uint8_t bytes[TABLE_BYTES]; int cut, value; uint8_t patterns[32];} MachineEdit;
 
 // what the page shows, taken at the end of every block
-typedef struct {uint8_t playing, pos, pattern, row, speed, song_len; uint16_t period[4]; uint8_t volume[4], dma[4]; float peak[4];} Display;
+typedef struct {
+    _Atomic uint8_t playing, pos, pattern, row, speed, song_len;
+    _Atomic uint16_t period[4];
+    _Atomic uint8_t volume[4], dma[4];
+    _Atomic float peak[4];
+} Display;
 
 typedef struct {
     clap_plugin_t plugin;
     const clap_host_t *host;
     double sample_rate;
     int ready;
-    int playing;
+    atomic_int playing;
     uint8_t *snapshots;      // the machine before tick k * SNAPSHOT_TICKS
     uint32_t snapshot_size;
     uint32_t snapshot_count;
@@ -127,8 +141,9 @@ typedef struct {
     int64_t beat_start_tick;
     int64_t beat_ticks;
     uint8_t *fork;           // a snapshot to measure the next beat with
+    uint8_t *reference;      // the machine at an earlier beat, a seek past the pass looks for the song's loop with it
     double expected_beats;   // where the next block starts if the transport does not jump
-    double values[PARAM_COUNT];
+    _Atomic double values[PARAM_COUNT];
     atomic_int mix_dirty;
     uint8_t *module;         // the module as loaded, what the state saves
     uint32_t module_len;
@@ -156,6 +171,10 @@ static int try_machine(void) {return !atomic_flag_test_and_set_explicit(&machine
 static void take_machine(void) {while (!try_machine()) {sched_yield();}}
 
 static void leave_machine(void) {atomic_flag_clear_explicit(&machine_taken, memory_order_release);}
+
+// for what the page and the audio share, single values without an order
+#define load_value(field) atomic_load_explicit(&(field), memory_order_relaxed)
+#define store_value(field, value) atomic_store_explicit(&(field), value, memory_order_relaxed)
 
 static const char *features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SAMPLER, CLAP_PLUGIN_FEATURE_STEREO, NULL};
 
@@ -188,6 +207,7 @@ static void tracker_destroy(const clap_plugin_t *plugin) {
     free(tracker->times);
     free(tracker->tick_pos);
     free(tracker->fork);
+    free(tracker->reference);
     free(tracker->module);
     free(tracker);
 }
@@ -211,10 +231,11 @@ static void spread_beats(double *slots, uint32_t count) {
 
 // Ticks in the beat starting now, counted on a fork of the machine that is thrown away.
 static int64_t measure_beat(Tracker *tracker) {
+    if (ust_lost()) {return 1;}
     ust_snapshot_save(tracker->fork);
     double slots = 0.0;
     int64_t ticks = 0;
-    while (slots < 1.0 - 1.0e-9 && ticks < 1024) {
+    while (slots < 1.0 - 1.0e-9 && ticks < 1024 && !ust_lost()) {
         ust_skip_ticks(1, 0.0, 1.0);
         slots += tick_slots();
         ticks++;
@@ -268,6 +289,7 @@ static int begin_pass(Tracker *tracker) {
     free(tracker->times);
     free(tracker->tick_pos);
     free(tracker->fork);
+    free(tracker->reference);
     tracker->snapshots = NULL;
     tracker->times = NULL;
     tracker->tick_pos = NULL;
@@ -277,12 +299,14 @@ static int begin_pass(Tracker *tracker) {
     tracker->pass_ended = 0;
     tracker->snapshot_size = ust_snapshot_size();
     tracker->fork = (uint8_t *) malloc(tracker->snapshot_size);
-    if (tracker->fork == NULL || !reserve_pass(tracker, 1)) {return 0;}
+    tracker->reference = (uint8_t *) malloc(tracker->snapshot_size);
+    if (tracker->fork == NULL || tracker->reference == NULL || !reserve_pass(tracker, 1)) {return 0;}
     const int initial = ust_song_pos() * 64 + ust_row();
     ust_snapshot_save(tracker->fork);
     int lead = 0;
     while (lead < 256) {
         ust_skip_ticks(1, 0.0, 1.0);
+        if (ust_lost()) {return 0;}
         if (ust_song_pos() * 64 + ust_row() != initial) {break;}
         lead++;
     }
@@ -295,12 +319,14 @@ static int begin_pass(Tracker *tracker) {
 
 // The silent pass on from `tick_count`, the machine standing there, a snapshot every SNAPSHOT_TICKS, until the beat in
 // which a backward position jump (the song wraps or loops with Bxx) happened is complete, the cap, or the first beat
-// past `until`.
-static void extend_pass(Tracker *tracker, double until) {
+// past `until`. False when the routine gets lost, in a damaged module.
+static bool extend_pass(Tracker *tracker, double until) {
     const uint32_t from = tracker->tick_count;
     double slots = tracker->times[from];
     int last_pos = from == 0 ? 0 : tracker->tick_pos[from - 1];
     int ended = 0;
+    bool lost = false;
+    double cycles = 0.0;
     ust_log_truncate(from, 1);
     for (int64_t tick = from; tick < MAX_SNAPSHOT_TICKS; tick++) {
         if (is_beat(slots) && (ended || round(slots) > until)) {break;}
@@ -309,18 +335,20 @@ static void extend_pass(Tracker *tracker, double until) {
             ust_snapshot_save(tracker->snapshots + (size_t) tracker->snapshot_count++ * tracker->snapshot_size);
         }
         tracker->times[tick] = slots;
-        ust_skip_ticks(1, 0.0, 1.0);
+        cycles += ust_skip_ticks(1, 0.0, 1.0);
         slots += tick_slots();
         const int pos = ust_song_pos();
         tracker->tick_pos[tick] = (uint8_t) pos;
         tracker->tick_count = (uint32_t) tick + 1;
         if (pos < last_pos) {ended = 1;}
         last_pos = pos;
+        if (ust_lost() || cycles > fmin(PASS_CYCLES_MAX, PASS_CYCLES_FREE + PASS_CYCLES_PER_TICK * (double) (tick + 1 - from))) {lost = true; break;}
     }
     ust_log(0);
-    tracker->pass_ended = ended || tracker->tick_count >= MAX_SNAPSHOT_TICKS;
+    tracker->pass_ended = ended || lost || tracker->tick_count >= MAX_SNAPSHOT_TICKS;
     tracker->times[tracker->tick_count] = is_beat(slots) ? round(slots) : slots;
     spread_beats(tracker->times + from, tracker->tick_count - from);
+    return !lost;
 }
 
 // The machine at the end of the pass, the tick log up to it, so the pass runs on from there.
@@ -334,8 +362,7 @@ static void resume_pass(Tracker *tracker) {
 
 static int build_snapshots(Tracker *tracker) {
     if (!begin_pass(tracker)) {return 0;}
-    extend_pass(tracker, INFINITY);
-    if (tracker->snapshot_count == 0) {return 0;}
+    if (!extend_pass(tracker, INFINITY) || tracker->snapshot_count == 0) {return 0;}
     ust_snapshot_load(tracker->snapshots);
     return 1;
 }
@@ -375,6 +402,32 @@ static void cut_pass(Tracker *tracker, const MachineEdit *edit) {
     ust_log_truncate(cut, 0);
 }
 
+// Past the pass the song loops: once the machine is at a beat as it was at an earlier one, everything in between
+// repeats, so a replay can leave out whole rounds. One is left to play, in it every channel starts a sample again.
+typedef struct {double beat, limit; int64_t tick; uint32_t restarts[4]; int searching;} LoopSearch;
+
+static void skip_rounds(Tracker *tracker, LoopSearch *search, double target) {
+    if (!search->searching || tracker->next_tick < tracker->tick_count || tracker->next_tick != tracker->beat_start_tick) {return;}
+    const double beat = tracker->beat_start; // measure_beat has just put the machine at this beat into `fork`
+    if (search->tick >= 0 && ust_snapshot_same(tracker->fork, tracker->reference)) {
+        search->searching = 0;
+        // a sample that plays on through a whole round isn't at the same place after it
+        for (int c = 0; c < 4; c++) {if (ust_chan_dma(c) && ust_chan_restarts(c) == search->restarts[c]) {return;}}
+        const double rounds = floor((target - beat) / (beat - search->beat)) - 1.0;
+        if (rounds < 1.0 || beat != floor(beat)) {return;}
+        tracker->beat_start += rounds * (beat - search->beat);
+        tracker->next_tick += (int64_t) rounds * (tracker->next_tick - search->tick);
+        tracker->beat_start_tick = tracker->next_tick;
+        tracker->next_beat = tracker->beat_start;
+    } else if (search->tick < 0 || beat - search->beat >= search->limit) {
+        if (search->tick >= 0) {search->limit *= 2.0;}
+        memcpy(tracker->reference, tracker->fork, tracker->snapshot_size);
+        search->beat = beat;
+        search->tick = tracker->next_tick;
+        for (int c = 0; c < 4; c++) {search->restarts[c] = ust_chan_restarts(c);}
+    }
+}
+
 // The machine as it is at `beats`: every tick before it fired, Paula moved on to it.
 static void seek(Tracker *tracker, double beats, double bpm) {
     if (!tracker->pass_ended && beats - 1.0e-9 > tracker->times[tracker->tick_count]) {
@@ -391,7 +444,9 @@ static void seek(Tracker *tracker, double beats, double bpm) {
         ust_snapshot_load(tracker->snapshots + (size_t) index * tracker->snapshot_size);
         tracker->next_tick = (int64_t) index * SNAPSHOT_TICKS;
         schedule(tracker);
-        while (tracker->next_beat < target) {
+        LoopSearch search = {.limit = fmax(4.0, times[last]), .tick = -1, .searching = 1};
+        while (tracker->next_beat < target && !ust_lost()) {
+            skip_rounds(tracker, &search, target);
             const double from = tracker->next_beat;
             ust_skip_ticks(1, 0.0, 1.0);
             tracker->next_tick++;
@@ -428,23 +483,23 @@ static double frames_until(double delta, double tempo, double tempo_inc, double 
 
 // equal power pan, the separation narrowing every pan towards the centre
 static void apply_mix(Tracker *tracker, int ramp) {
+    tracker->mix_dirty = 0; // before reading: a change meanwhile asks again
     for (int c = 0; c < 4; c++) {
-        const double pan = tracker->values[PARAM_PAN + c] * tracker->values[PARAM_SEPARATION];
+        const double pan = load_value(tracker->values[PARAM_PAN + c]) * load_value(tracker->values[PARAM_SEPARATION]);
         const double angle = (pan + 1.0) * M_PI * 0.25;
-        const double gain = tracker->values[PARAM_MUTE + c] >= 0.5 ? 0.0 : tracker->values[PARAM_VOLUME + c];
+        const double gain = load_value(tracker->values[PARAM_MUTE + c]) >= 0.5 ? 0.0 : load_value(tracker->values[PARAM_VOLUME + c]);
         ust_set_mix(c, (float) (cos(angle) * gain), (float) (sin(angle) * gain), ramp);
     }
-    ust_set_filter(tracker->values[PARAM_FILTER] >= 0.5);
-    ust_set_declick(tracker->values[PARAM_DECLICK] >= 0.5);
-    tracker->mix_dirty = 0;
+    ust_set_filter(load_value(tracker->values[PARAM_FILTER]) >= 0.5);
+    ust_set_declick(load_value(tracker->values[PARAM_DECLICK]) >= 0.5);
 }
 
 static void handle_event(Tracker *tracker, const clap_event_header_t *header) {
     if (header->space_id != CLAP_CORE_EVENT_SPACE_ID || header->type != CLAP_EVENT_PARAM_VALUE) {return;}
     const clap_event_param_value_t *event = (const clap_event_param_value_t *) header;
-    if (event->param_id >= PARAM_COUNT) {return;}
+    if (event->param_id >= PARAM_COUNT || !isfinite(event->value)) {return;}
     const Param *param = &Params[event->param_id];
-    tracker->values[event->param_id] = fmin(param->max, fmax(param->min, event->value));
+    store_value(tracker->values[event->param_id], fmin(param->max, fmax(param->min, event->value)));
     tracker->mix_dirty = 1;
 }
 
@@ -458,15 +513,20 @@ static int pattern_count(const uint8_t *table) {
     return count;
 }
 
-// the module into the machine with room for every pattern, playing from its start, the next block seeks to the transport
+// the module into a machine started anew, so nothing is left of the last one, with room for every pattern, playing from
+// its start, the next block seeks to the transport
 static int start_module(Tracker *tracker) {
     tracker->playing = 0;
     tracker->edit_read = tracker->edit_write;
-    return ust_load_module_slots(tracker->module, tracker->module_len, (uint32_t) pattern_slots(tracker->module)) == 0
+    ust_init(tracker->sample_rate);
+    ust_set_external_clock(1);
+    return ust_load_program(ptplay, ptplay_len) == 0
+        && ust_load_module_slots(tracker->module, tracker->module_len, (uint32_t) pattern_slots(tracker->module)) == 0
         && ust_play() == 0 && build_snapshots(tracker);
 }
 
-// takes ownership of `module`, keeps the previous one if the new one does not start
+// takes ownership of `module`, keeps the previous one if the new one does not start, also while the plugin is not active:
+// it would fail to activate later
 static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len) {
     const uint32_t count = (uint32_t) pattern_count(module + 952), slots = (uint32_t) pattern_slots(module);
     if (module_len + (slots > count ? slots - count : 0) * 1024u > MODULE_MAX_BYTES) { // no room in the machine
@@ -477,11 +537,11 @@ static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len) 
     const uint32_t previous_len = tracker->module_len;
     tracker->module = module;
     tracker->module_len = module_len;
-    if (tracker->ready && !start_module(tracker)) {
+    if (!start_module(tracker)) {
         tracker->module = previous;
         tracker->module_len = previous_len;
         free(module);
-        start_module(tracker);
+        if (!start_module(tracker)) {tracker->ready = 0;}
         return false;
     }
     free(previous);
@@ -495,7 +555,7 @@ static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len) 
 static bool edit_table(Tracker *tracker, int position, int pattern) {
     if (tracker->edit_write - tracker->edit_read >= MACHINE_EDITS) {return false;}
     const uint8_t *file = tracker->module;
-    const int length = file[950];
+    const int length = file[950] < 128 ? file[950] : 128; // a damaged module may claim more than the table has
     const int slots = pattern_slots(file);
     uint8_t table[128];
     memcpy(table, file + 952, 128);
@@ -654,11 +714,7 @@ static bool edit_sample(Tracker *tracker, int slot, const uint8_t *header, const
     memcpy(target, header, 30);
     put_word(target + 22, size / 2u);
     sanitize_header(target);
-    free(tracker->module);
-    tracker->module = edited;
-    tracker->module_len = len;
-    if (tracker->ready) {tracker->ready = start_module(tracker);}
-    tracker->module_serial++;
+    if (!swap_module(tracker, edited, len)) {return false;}
     if (tracker->host_state != NULL) {tracker->host_state->mark_dirty(tracker->host);}
     return true;
 }
@@ -691,18 +747,18 @@ static void drain_out_events(Tracker *tracker, const clap_output_events_t *out) 
 
 static void capture_display(Tracker *tracker, int playing) {
     Display *display = &tracker->display;
-    display->playing = (uint8_t) playing;
-    display->pos = (uint8_t) ust_song_pos();
-    display->pattern = (uint8_t) ust_pattern();
-    display->row = (uint8_t) ust_row();
-    display->speed = (uint8_t) ust_tick_speed();
-    display->song_len = (uint8_t) ust_song_len();
+    store_value(display->playing, (uint8_t) playing);
+    store_value(display->pos, (uint8_t) ust_song_pos());
+    store_value(display->pattern, (uint8_t) ust_pattern());
+    store_value(display->row, (uint8_t) ust_row());
+    store_value(display->speed, (uint8_t) ust_tick_speed());
+    store_value(display->song_len, (uint8_t) ust_song_len());
     for (int c = 0; c < 4; c++) {
-        display->period[c] = (uint16_t) ust_chan_period(c);
-        display->volume[c] = (uint8_t) (playing ? ust_chan_volume(c) : 0);
-        display->dma[c] = (uint8_t) (playing && ust_chan_dma(c));
+        store_value(display->period[c], (uint16_t) ust_chan_period(c));
+        store_value(display->volume[c], (uint8_t) (playing ? ust_chan_volume(c) : 0));
+        store_value(display->dma[c], (uint8_t) (playing && ust_chan_dma(c)));
         const float peak = ust_chan_peak(c);
-        if (peak > display->peak[c]) {display->peak[c] = peak;}
+        if (peak > load_value(display->peak[c])) {store_value(display->peak[c], peak);}
     }
 }
 
@@ -712,10 +768,8 @@ static bool tracker_activate(const clap_plugin_t *plugin, double sample_rate, ui
     Tracker *tracker = (Tracker *) plugin->plugin_data;
     tracker->sample_rate = sample_rate;
     tracker->playing = 0;
-    ust_init(sample_rate);
     apply_mix(tracker, 0);
-    ust_set_external_clock(1);
-    tracker->ready = ust_load_program(ptplay, ptplay_len) == 0 && start_module(tracker);
+    tracker->ready = start_module(tracker);
     return tracker->ready;
 }
 
@@ -769,6 +823,11 @@ static clap_process_status tracker_process(const clap_plugin_t *plugin, const cl
     tracker->playing = 1;
     uint32_t frame = 0;
     while (frame < frames) {
+        if (ust_lost()) { // in a damaged module: silent until the transport starts anew or jumps
+            memset(left + frame, 0, (frames - frame) * sizeof(float));
+            memset(right + frame, 0, (frames - frame) * sizeof(float));
+            break;
+        }
         const double at = frames_until(tracker->next_beat - start, tempo, tempo_inc, tracker->sample_rate);
         if (at <= (double) frame) {
             ust_tick();
@@ -776,7 +835,8 @@ static clap_process_status tracker_process(const clap_plugin_t *plugin, const cl
             schedule(tracker);
             continue;
         }
-        const uint32_t until = at >= (double) frames ? frames : (uint32_t) ceil(at);
+        uint32_t until = at >= (double) frames ? frames : (uint32_t) ceil(at);
+        if (until - frame > RENDER_FRAMES) {until = frame + RENDER_FRAMES;}
         ust_render((int) (until - frame));
         memcpy(left + frame, ust_out_l(), (until - frame) * sizeof(float));
         memcpy(right + frame, ust_out_r(), (until - frame) * sizeof(float));
@@ -822,7 +882,7 @@ static bool params_get_info(const clap_plugin_t *plugin, uint32_t index, clap_pa
 
 static bool params_get_value(const clap_plugin_t *plugin, clap_id id, double *value) {
     if (id >= PARAM_COUNT) {return false;}
-    *value = ((Tracker *) plugin->plugin_data)->values[id];
+    *value = load_value(((Tracker *) plugin->plugin_data)->values[id]);
     return true;
 }
 
@@ -900,7 +960,9 @@ static bool state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream
     const uint32_t patterns_end = tracker->module_len < 1084u + count * 1024u ? tracker->module_len : 1084u + count * 1024u;
     const uint32_t stored = 1084u + slots * 1024u + (tracker->module_len - patterns_end);
     static const uint8_t zeros[1024];
-    if (!write_all(stream, header, sizeof(header)) || !write_all(stream, tracker->values, sizeof(tracker->values))
+    double values[PARAM_COUNT];
+    for (int index = 0; index < PARAM_COUNT; index++) {values[index] = load_value(tracker->values[index]);}
+    if (!write_all(stream, header, sizeof(header)) || !write_all(stream, values, sizeof(values))
         || !write_all(stream, &slots, sizeof(slots)) || !write_all(stream, &stored, sizeof(stored))
         || !write_all(stream, tracker->module, patterns_end)) {return false;}
     for (uint32_t at = patterns_end; at < 1084u + slots * 1024u; at += 1024u) {
@@ -967,14 +1029,16 @@ static bool state_load(const clap_plugin_t *plugin, const clap_istream_t *stream
     double values[PARAM_COUNT];
     memcpy(values, data + sizeof(header), sizeof(values));
     free(data);
-    for (int index = 0; index < PARAM_COUNT; index++) {
-        tracker->values[index] = fmin(Params[index].max, fmax(Params[index].min, values[index]));
-    }
-    tracker->mix_dirty = 1;
     take_machine();
     const bool started = swap_module(tracker, module, module_len);
+    if (started) {
+        for (int index = 0; index < PARAM_COUNT; index++) {
+            store_value(tracker->values[index], fmin(Params[index].max, fmax(Params[index].min, values[index])));
+        }
+        tracker->mix_dirty = 1;
+    }
     leave_machine();
-    if (tracker->host_params != NULL) {tracker->host_params->rescan(tracker->host, CLAP_PARAM_RESCAN_VALUES);}
+    if (started && tracker->host_params != NULL) {tracker->host_params->rescan(tracker->host, CLAP_PARAM_RESCAN_VALUES);}
     return started;
 }
 
@@ -999,26 +1063,29 @@ static void put_u32(uint8_t *target, uint32_t value) {memcpy(target, &value, 4);
 // the peaks since the last status, the page polls once per frame
 static void send_status(Tracker *tracker) {
     uint8_t message[STATUS_BYTES];
-    const Display *display = &tracker->display;
+    Display *display = &tracker->display;
     memset(message, 0, sizeof(message));
     message[0] = PLUGIN_STATUS;
-    message[1] = display->playing;
-    message[2] = display->pos;
-    message[3] = display->pattern;
-    message[4] = display->row;
-    message[5] = display->speed;
-    message[6] = display->song_len;
+    message[1] = load_value(display->playing);
+    message[2] = load_value(display->pos);
+    message[3] = load_value(display->pattern);
+    message[4] = load_value(display->row);
+    message[5] = load_value(display->speed);
+    message[6] = load_value(display->song_len);
     put_u32(message + 8, tracker->module_serial);
     for (int c = 0; c < 4; c++) {
-        memcpy(message + 12 + c * 4, &display->period[c], 2);
-        message[12 + c * 4 + 2] = display->volume[c];
-        message[12 + c * 4 + 3] = display->dma[c];
+        const uint16_t period = load_value(display->period[c]);
+        memcpy(message + 12 + c * 4, &period, 2);
+        message[12 + c * 4 + 2] = load_value(display->volume[c]);
+        message[12 + c * 4 + 3] = load_value(display->dma[c]);
     }
     for (int c = 0; c < 4; c++) {
-        message[28 + c] = (uint8_t) lroundf(fminf(1.0f, tracker->display.peak[c]) * 255.0f);
-        tracker->display.peak[c] = 0.0f;
+        message[28 + c] = (uint8_t) lroundf(fminf(1.0f, atomic_exchange_explicit(&display->peak[c], 0.0f, memory_order_relaxed)) * 255.0f);
     }
-    memcpy(message + 32, tracker->values, PARAM_COUNT * 8);
+    for (int index = 0; index < PARAM_COUNT; index++) {
+        const double value = load_value(tracker->values[index]);
+        memcpy(message + 32 + index * 8, &value, 8);
+    }
     tracker->host_webview->send(tracker->host, message, sizeof(message));
 }
 
@@ -1038,12 +1105,12 @@ static void page_param(Tracker *tracker, uint16_t type, const uint8_t *bytes, ui
     if (size < 8) {return;}
     memcpy(&id, bytes + 4, 4);
     if (id >= PARAM_COUNT) {return;}
-    double value = tracker->values[id];
+    double value = load_value(tracker->values[id]);
     if (type == CLAP_EVENT_PARAM_VALUE) {
         if (size < 16) {return;}
         memcpy(&value, bytes + 8, 8);
         value = fmin(Params[id].max, fmax(Params[id].min, value));
-        tracker->values[id] = value;
+        store_value(tracker->values[id], value);
         tracker->mix_dirty = 1;
     }
     push_out_event(tracker, type, id, value);
