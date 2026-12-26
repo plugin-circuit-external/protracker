@@ -21,9 +21,11 @@ JavaScript and CSS are the same files as in the author's bundle.
 
 ## Licences
 
-- The plugin is MIT, the playroutine public domain, Musashi MIT.
+- The bundle is MIT AND AGPL-3.0-or-later. The plugin is MIT, the playroutine public domain, Musashi MIT.
 - **The page contains openDAW's libraries (`@opendaw/lib-*`, `studio-enums`), which are AGPL-3.0-or-later.** Their packages say so, the original's README
-  doesn't mention it. That licence applies to the built page as a whole; its source is in this repository.
+  doesn't mention it. That licence applies to the built page as a whole, its text is in the bundle as
+  `LICENSE-AGPL-3.0.txt`. The page's source is in this repository, with the libraries' versions in `wclap/commons/page/package-lock.json`. The libraries' source at
+  exactly these versions is [openDAW at `88113f8`](https://github.com/andremichelle/openDAW/tree/88113f892cea2fa9495289a9c166b6fe0f93ce69/packages).
 - The four example modules are listed as public domain on The Mod Archive (195782, 208535 and 211660 by JAM, 175731 by Katie Cadet); the files here
   are the same as there.
 - `assets/ptplay` has the checksum the README names. It was not assembled again.
@@ -32,4 +34,6 @@ JavaScript and CSS are the same files as in the author's bundle.
 
 - It plays only with the host's transport: the song follows the project's position and tempo.
 - The emulator is one machine per module, so a host that puts two instances into one module gets only the first, as in the original.
+- A module that is refused for its size gives no message in the page.
+- Not tested: in a DAW and in openDAW.
 - An edit that makes the song longer can still allocate memory on the audio thread at the next jump, as in the original.

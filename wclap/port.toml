@@ -1,9 +1,11 @@
 title = "ProTracker"
 description = "The original ProTracker 2.3A playroutine on an emulated Amiga, locked to the project's tempo and position"
 authors = ["André Michelle"]
-license = "MIT"
+license = "MIT AND AGPL-3.0-or-later"
 homepage = "https://github.com/andremichelle/ProTracker"
-notice = "The plugin and its page are MIT, but the page contains libraries under the AGPL-3.0-or-later: that licence applies to the page as a whole."
+notice = """The plugin (module.wasm) and the page's own code are MIT, see LICENSE. The page contains openDAW's libraries, which are AGPL-3.0-or-later, see
+LICENSE-AGPL-3.0.txt: that licence applies to the built page as a whole. The source of exactly these versions of the libraries:
+https://github.com/andremichelle/openDAW/tree/88113f892cea2fa9495289a9c166b6fe0f93ce69/packages (lib/dom, lib/jsx, lib/runtime, lib/std, studio/enums)."""
 
 [upstream]
 repository = "https://github.com/andremichelle/ProTracker"
@@ -47,7 +49,7 @@ notice = ["README.md:168-168"]
 [[component]]
 name = "openDAW libraries"
 license = "AGPL-3.0-or-later"
-url = "https://github.com/andremichelle/openDAW"
+url = "https://github.com/andremichelle/openDAW/tree/88113f892cea2fa9495289a9c166b6fe0f93ce69"
 revision = "@opendaw/lib-dom 0.0.91, lib-jsx 0.0.93, lib-runtime 0.0.87, lib-std 0.0.86, studio-enums 0.1.4"
 copyright = ["André Michelle"]
 note = "in the page"

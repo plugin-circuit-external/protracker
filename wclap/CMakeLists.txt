@@ -43,8 +43,9 @@ add_custom_command(OUTPUT "${BUNDLE}/index.html"
     COMMAND "${NODE}" "${PACKAGES}/vite/bin/vite.js" build -c "${HERE}/vite.config.mjs" --logLevel warn --outDir "${CMAKE_BINARY_DIR}/page"
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${BUNDLE}/assets"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/page" "${BUNDLE}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${PACKAGES}/@opendaw/lib-std/LICENSE" "${BUNDLE}/LICENSE-AGPL-3.0.txt"
     DEPENDS ${page_sources} "${HERE}/vite.config.mjs" "${HERE}/commons/page/package-lock.json"
-        "${PACKAGES}/vite/LICENSE.md" VERBATIM)
+        "${PACKAGES}/@opendaw/lib-std/LICENSE" "${PACKAGES}/vite/LICENSE.md" VERBATIM)
 list(TRANSFORM EXAMPLES PREPEND "${HERE}/mods/" OUTPUT_VARIABLE example_files)
 list(JOIN EXAMPLES "\",\"" index)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/gen/index.json" CONTENT "[\"${index}\"]\n")
