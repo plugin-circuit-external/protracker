@@ -20,7 +20,7 @@ export namespace PluginParams {
 // message types, see webview_receive in wclap/protracker.c
 const PAGE_POLL = 1, PAGE_MODULE_REQUEST = 2, PAGE_LOAD = 3, PAGE_PARAM_BEGIN = 4, PAGE_PARAM_SET = 5, PAGE_PARAM_END = 6,
     PAGE_SET_PATTERN = 7, PAGE_INSERT_PATTERN = 8, PAGE_SET_CELL = 9, PAGE_SET_SAMPLE_HEADER = 10, PAGE_SET_SAMPLE = 11
-const PLUGIN_STATUS = 1, PLUGIN_MODULE = 2
+const PLUGIN_STATUS = 1, PLUGIN_MODULE = 2, PLUGIN_REFUSED = 3
 
 /** The page's end of the plugin: polls the replayer every frame, fetches the module when it changed, sends edits. */
 export class PluginLink implements Replayer, Terminable {
@@ -153,6 +153,8 @@ export class PluginLink implements Replayer, Terminable {
             const result = tryCatch(() => Module.parse(new Uint8Array(buffer, 8)))
             this.#serial = view.getUint32(4, true)
             if (result.status === "success") {this.module.wrap(result.value)} else {this.error.setValue(String(result.error))}
+        } else if (type === PLUGIN_REFUSED) {
+            this.error.setValue("The module is too large or damaged")
         }
     }
 }

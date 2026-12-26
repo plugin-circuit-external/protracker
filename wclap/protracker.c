@@ -53,11 +53,12 @@ extern int ust_paula_rebuild(uint32_t count, double paula_clocks_per_beat, doubl
 #define ROWS_PER_BEAT 4.0
 #define SNAPSHOT_TICKS 128
 #define MAX_SNAPSHOT_TICKS (1 << 17)
-// what a pass may take, else a damaged module runs for a minute: the original's 130 modules need at most 6200 cycles a
-// tick on average and 6.7e8 altogether
-#define PASS_CYCLES_PER_TICK 12000.0
+// What a pass may take before it ends early like at MAX_SNAPSHOT_TICKS, else a damaged module loads for a minute. E91 on
+// all four channels takes 28500 cycles a tick, usual songs 6200 at most.
+#define PASS_CYCLES_PER_TICK 32000.0
 #define PASS_CYCLES_FREE 2.0e7
-#define PASS_CYCLES_MAX 1.0e9
+#define PASS_CYCLES_MAX 1.5e9
+#define BEAT_CYCLES 4.0e7         // on top of it, to end the pass with a whole beat
 #define NOMINAL_BPM 125.0
 #define JUMP_TOLERANCE_BEATS 1.0e-3
 #define STATE_MAGIC 0x43575450u // "PTWC"
@@ -79,7 +80,7 @@ enum {
     PAGE_SET_PATTERN = 7, PAGE_INSERT_PATTERN = 8, PAGE_SET_CELL = 9, PAGE_SET_SAMPLE_HEADER = 10, PAGE_SET_SAMPLE = 11
 };
 // plugin -> page
-enum {PLUGIN_STATUS = 1, PLUGIN_MODULE = 2};
+enum {PLUGIN_STATUS = 1, PLUGIN_MODULE = 2, PLUGIN_REFUSED = 3};
 #define STATUS_BYTES (32 + PARAM_COUNT * 8)
 
 // ids are indices into Params
@@ -134,6 +135,7 @@ typedef struct {
     double *times;           // the beat tick k fires at, for every tick of the snapshot pass and the one after
     uint8_t *tick_pos;       // the song position after tick k of the pass
     uint32_t tick_count;     // ticks in the snapshot pass
+    int damaged;             // the routine got lost in the pass, the song is silent from there on
     int pass_ended;          // the pass reached the song end or the cap, else an edit cut it and a seek runs it on
     int64_t next_tick;       // the next tick to fire
     double next_beat;        // the beat it fires at
@@ -297,6 +299,7 @@ static int begin_pass(Tracker *tracker) {
     tracker->snapshot_capacity = 0;
     tracker->tick_count = 0;
     tracker->pass_ended = 0;
+    tracker->damaged = 0;
     tracker->snapshot_size = ust_snapshot_size();
     tracker->fork = (uint8_t *) malloc(tracker->snapshot_size);
     tracker->reference = (uint8_t *) malloc(tracker->snapshot_size);
@@ -306,7 +309,7 @@ static int begin_pass(Tracker *tracker) {
     int lead = 0;
     while (lead < 256) {
         ust_skip_ticks(1, 0.0, 1.0);
-        if (ust_lost()) {return 0;}
+        if (ust_lost()) {lead = 0; break;} // the pass finds it again
         if (ust_song_pos() * 64 + ust_row() != initial) {break;}
         lead++;
     }
@@ -319,13 +322,12 @@ static int begin_pass(Tracker *tracker) {
 
 // The silent pass on from `tick_count`, the machine standing there, a snapshot every SNAPSHOT_TICKS, until the beat in
 // which a backward position jump (the song wraps or loops with Bxx) happened is complete, the cap, or the first beat
-// past `until`. False when the routine gets lost, in a damaged module.
-static bool extend_pass(Tracker *tracker, double until) {
+// past `until`. The pass ends early in a damaged module in which the routine gets lost, and when it takes too long.
+static void extend_pass(Tracker *tracker, double until) {
     const uint32_t from = tracker->tick_count;
     double slots = tracker->times[from];
     int last_pos = from == 0 ? 0 : tracker->tick_pos[from - 1];
     int ended = 0;
-    bool lost = false;
     double cycles = 0.0;
     ust_log_truncate(from, 1);
     for (int64_t tick = from; tick < MAX_SNAPSHOT_TICKS; tick++) {
@@ -342,13 +344,15 @@ static bool extend_pass(Tracker *tracker, double until) {
         tracker->tick_count = (uint32_t) tick + 1;
         if (pos < last_pos) {ended = 1;}
         last_pos = pos;
-        if (ust_lost() || cycles > fmin(PASS_CYCLES_MAX, PASS_CYCLES_FREE + PASS_CYCLES_PER_TICK * (double) (tick + 1 - from))) {lost = true; break;}
+        if (ust_lost()) {tracker->damaged = 1; ended = 1; break;}
+        const double over = cycles - fmin(PASS_CYCLES_MAX, PASS_CYCLES_FREE + PASS_CYCLES_PER_TICK * (double) (tick + 1 - from));
+        if (over > 0.0) {ended = 1;}
+        if (over > BEAT_CYCLES) {break;}
     }
     ust_log(0);
-    tracker->pass_ended = ended || lost || tracker->tick_count >= MAX_SNAPSHOT_TICKS;
+    tracker->pass_ended = ended || tracker->tick_count >= MAX_SNAPSHOT_TICKS;
     tracker->times[tracker->tick_count] = is_beat(slots) ? round(slots) : slots;
     spread_beats(tracker->times + from, tracker->tick_count - from);
-    return !lost;
 }
 
 // The machine at the end of the pass, the tick log up to it, so the pass runs on from there.
@@ -362,7 +366,8 @@ static void resume_pass(Tracker *tracker) {
 
 static int build_snapshots(Tracker *tracker) {
     if (!begin_pass(tracker)) {return 0;}
-    if (!extend_pass(tracker, INFINITY) || tracker->snapshot_count == 0) {return 0;}
+    extend_pass(tracker, INFINITY);
+    if (tracker->snapshot_count == 0) {return 0;}
     ust_snapshot_load(tracker->snapshots);
     return 1;
 }
@@ -526,8 +531,9 @@ static int start_module(Tracker *tracker) {
 }
 
 // takes ownership of `module`, keeps the previous one if the new one does not start, also while the plugin is not active:
-// it would fail to activate later
-static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len) {
+// it would fail to activate later. A new module is refused if it is damaged, a song that was already in the plugin (a
+// state, an edit) never is: it plays up to the damage.
+static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len, bool is_new) {
     const uint32_t count = (uint32_t) pattern_count(module + 952), slots = (uint32_t) pattern_slots(module);
     if (module_len + (slots > count ? slots - count : 0) * 1024u > MODULE_MAX_BYTES) { // no room in the machine
         free(module);
@@ -537,7 +543,7 @@ static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len) 
     const uint32_t previous_len = tracker->module_len;
     tracker->module = module;
     tracker->module_len = module_len;
-    if (!start_module(tracker)) {
+    if (!start_module(tracker) || (is_new && tracker->damaged)) {
         tracker->module = previous;
         tracker->module_len = previous_len;
         free(module);
@@ -714,7 +720,7 @@ static bool edit_sample(Tracker *tracker, int slot, const uint8_t *header, const
     memcpy(target, header, 30);
     put_word(target + 22, size / 2u);
     sanitize_header(target);
-    if (!swap_module(tracker, edited, len)) {return false;}
+    if (!swap_module(tracker, edited, len, false)) {return false;}
     if (tracker->host_state != NULL) {tracker->host_state->mark_dirty(tracker->host);}
     return true;
 }
@@ -974,7 +980,7 @@ static bool state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream
 
 // the module of a version 2 state: its patterns without the empty room behind them, then the samples
 static uint8_t *module_of_slots(const uint8_t *stored, uint32_t stored_len, uint32_t slots, uint32_t *module_len) {
-    if (stored_len < 1084u || slots > 100u || 1084u + slots * 1024u > stored_len) {return NULL;}
+    if (stored_len < 1084u || slots > 256u || 1084u + slots * 1024u > stored_len) {return NULL;}
     const uint32_t count = (uint32_t) pattern_count(stored + 952);
     if (count > slots) {return NULL;}
     const uint32_t samples = stored_len - 1084u - slots * 1024u;
@@ -1030,7 +1036,7 @@ static bool state_load(const clap_plugin_t *plugin, const clap_istream_t *stream
     memcpy(values, data + sizeof(header), sizeof(values));
     free(data);
     take_machine();
-    const bool started = swap_module(tracker, module, module_len);
+    const bool started = swap_module(tracker, module, module_len, false);
     if (started) {
         for (int index = 0; index < PARAM_COUNT; index++) {
             store_value(tracker->values[index], fmin(Params[index].max, fmax(Params[index].min, values[index])));
@@ -1153,13 +1159,18 @@ static bool webview_receive(const clap_plugin_t *plugin, const void *buffer, uin
             return true;
         case PAGE_LOAD: {
             const uint32_t module_len = size - 4;
-            if (size < 4 + 1084 || module_len > MODULE_MAX_BYTES) {return false;}
-            uint8_t *module = (uint8_t *) malloc(module_len);
-            if (module == NULL) {return false;}
-            memcpy(module, bytes + 4, module_len);
-            take_machine();
-            const bool started = swap_module(tracker, module, module_len);
-            leave_machine();
+            uint8_t *module = size < 4 + 1084 || module_len > MODULE_MAX_BYTES ? NULL : (uint8_t *) malloc(module_len);
+            bool started = false;
+            if (module != NULL) {
+                memcpy(module, bytes + 4, module_len);
+                take_machine();
+                started = swap_module(tracker, module, module_len, true);
+                leave_machine();
+            }
+            if (!started) {
+                const uint8_t message[4] = {PLUGIN_REFUSED};
+                tracker->host_webview->send(tracker->host, message, sizeof(message));
+            }
             if (started && tracker->host_state != NULL) {tracker->host_state->mark_dirty(tracker->host);}
             return started;
         }

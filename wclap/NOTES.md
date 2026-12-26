@@ -8,8 +8,8 @@ Build: `npm --prefix wclap/commons/page ci --ignore-scripts`, then `scripts/buil
 ## Sound
 
 The playroutine is untouched, the emulator only knows when a damaged module has thrown the routine off (see below). Compared with the author's own bundle at 44.1 and 48 kHz, 16 s each in 4 scenes with a transport that
-starts, stops, jumps and changes its tempo, and with moving parameters: all output is the same to the bit, and so are the saved states. The page's
-JavaScript and CSS are the same files as in the author's bundle.
+starts, stops, jumps and changes its tempo, and with moving parameters: all output is the same to the bit, and so are the saved states. The page
+is the author's, with one more message (see below).
 
 ## What was changed
 
@@ -18,9 +18,12 @@ JavaScript and CSS are the same files as in the author's bundle.
 - A module that is too big for the emulated machine's memory is refused. Before, the plugin could not be activated any more after loading it.
 - Every module starts in a machine that is cleared first. Before, a damaged module could leave something behind that changed the sound of the next one,
   and modules whose sample data is cut off played what the last module had left in memory.
-- Damaged modules: song lengths over 128 and pattern numbers over 127 no longer write past the plugin's lists. A module that takes far more of the
-  emulated processor than songs do is refused, instead of loading for up to a minute. If the routine gets lost while playing, the plugin is silent until the
-  transport starts again or jumps.
+- Damaged modules: song lengths over 128 and pattern numbers over 127 no longer write past the plugin's lists. A new module in which the
+  routine gets lost, so that it never returns, is refused, instead of loading for up to a minute. A saved or edited song is never refused for that: it plays up
+  to that place and is then silent until the transport starts again or jumps. So a project always opens again.
+- The song is played through in advance when it loads. That now ends early, at most after about 2 s, when it costs far more of the emulated processor than
+  songs do. The song still plays as a whole, only jumps behind that place take longer.
+- The page says so when a module is refused. Songs with pattern numbers over 99 can be opened again from a saved state.
 - Blocks of more than 4096 samples are rendered as a whole. Before, the rest of a long stretch without a tick was old memory.
 - A state that is refused changes nothing, parameter values that are not finite numbers are ignored.
 - A jump far past the song's end finds the song's loop and leaves out the rounds in between, with the same sound to the bit (see below).
@@ -42,11 +45,10 @@ JavaScript and CSS are the same files as in the author's bundle.
 
 - It plays only with the host's transport: the song follows the project's position and tempo.
 - The emulator is one machine per module, so a host that puts two instances into one module gets only the first, as in the original.
-- A module that is refused for its size gives no message in the page.
 - Not tested: in a DAW and in openDAW.
 - While the audio is suspended, the plugin takes 64 edits of steps, positions or sample headers. Further ones are refused until the audio runs again.
 - A jump past the song's end is replayed on the audio thread and can drop out: with the four example modules 0.04 to 0.12 s at bar 200, 0.08 to 0.2 s at
   bar 3000 (before: 2 s and more), measured in Node on an Apple Silicon Mac. Longer songs need more, up to
-  the time of three or four rounds of the song: about 1 s for the longest of the modules tried. Songs with Invert Loop (`EFx`) change their own samples, so nothing
+  the time of three or four rounds of the song: about 1.5 s for the longest of the modules tried. Songs with Invert Loop (`EFx`) change their own samples, so nothing
   can be left out, and they take longer the further the jump goes, as before.
 - An edit that makes the song longer can still allocate memory on the audio thread at the next jump, as in the original.
