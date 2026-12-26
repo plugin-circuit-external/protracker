@@ -7,6 +7,8 @@
 #include <clap/clap.h>
 #include <clap/ext/draft/webview.h>
 #include <math.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,18 +129,14 @@ typedef struct {
     uint8_t *fork;           // a snapshot to measure the next beat with
     double expected_beats;   // where the next block starts if the transport does not jump
     double values[PARAM_COUNT];
-    int mix_dirty;
+    atomic_int mix_dirty;
     uint8_t *module;         // the module as loaded, what the state saves
     uint32_t module_len;
     uint32_t module_serial;  // counts module swaps, the page fetches the module when it changes
-    uint8_t *pending_module; // a module from the page, swapped in at the next block start
-    uint32_t pending_len;
-    volatile int pending_ready;
-    volatile int reload_pending; // the module changed where the routine cannot follow (sample data), it starts anew
     MachineEdit machine_edits[MACHINE_EDITS];
-    volatile uint32_t edit_write, edit_read;
+    atomic_uint edit_write, edit_read;
     OutEvent out_events[OUT_EVENTS];
-    volatile uint32_t out_write, out_read;
+    atomic_uint out_write, out_read;
     Display display;
     uint32_t gui_width, gui_height;
     const clap_host_params_t *host_params;
@@ -148,6 +146,16 @@ typedef struct {
 
 // the emulator is one machine in globals, so one plugin per module instance
 static int instances = 0;
+
+// Who works with the machine and the module: a block that finds the main thread there stays silent, the main thread
+// waits for the block to end.
+static atomic_flag machine_taken = ATOMIC_FLAG_INIT;
+
+static int try_machine(void) {return !atomic_flag_test_and_set_explicit(&machine_taken, memory_order_acquire);}
+
+static void take_machine(void) {while (!try_machine()) {sched_yield();}}
+
+static void leave_machine(void) {atomic_flag_clear_explicit(&machine_taken, memory_order_release);}
 
 static const char *features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SAMPLER, CLAP_PLUGIN_FEATURE_STEREO, NULL};
 
@@ -181,7 +189,6 @@ static void tracker_destroy(const clap_plugin_t *plugin) {
     free(tracker->tick_pos);
     free(tracker->fork);
     free(tracker->module);
-    free(tracker->pending_module);
     free(tracker);
 }
 
@@ -461,6 +468,11 @@ static int start_module(Tracker *tracker) {
 
 // takes ownership of `module`, keeps the previous one if the new one does not start
 static bool swap_module(Tracker *tracker, uint8_t *module, uint32_t module_len) {
+    const uint32_t count = (uint32_t) pattern_count(module + 952), slots = (uint32_t) pattern_slots(module);
+    if (module_len + (slots > count ? slots - count : 0) * 1024u > MODULE_MAX_BYTES) { // no room in the machine
+        free(module);
+        return false;
+    }
     uint8_t *previous = tracker->module;
     const uint32_t previous_len = tracker->module_len;
     tracker->module = module;
@@ -609,7 +621,7 @@ static bool edit_sample_header(Tracker *tracker, int slot, const uint8_t *bytes)
 }
 
 // A sample's data from the page (empty clears the slot) with its header: the samples behind it move, so the routine
-// starts anew with the module at the next block.
+// starts anew with the module.
 static bool edit_sample(Tracker *tracker, int slot, const uint8_t *header, const uint8_t *data, uint32_t size) {
     if (slot < 0 || slot >= 31 || (size & 1) != 0 || size > 0xFFFFu * 2u) {return false;}
     const uint8_t *file = tracker->module;
@@ -645,7 +657,7 @@ static bool edit_sample(Tracker *tracker, int slot, const uint8_t *header, const
     free(tracker->module);
     tracker->module = edited;
     tracker->module_len = len;
-    tracker->reload_pending = 1;
+    if (tracker->ready) {tracker->ready = start_module(tracker);}
     tracker->module_serial++;
     if (tracker->host_state != NULL) {tracker->host_state->mark_dirty(tracker->host);}
     return true;
@@ -724,18 +736,12 @@ static clap_process_status tracker_process(const clap_plugin_t *plugin, const cl
     const uint32_t count = process->in_events->size(process->in_events);
     for (uint32_t index = 0; index < count; index++) {handle_event(tracker, process->in_events->get(process->in_events, index));}
     drain_out_events(tracker, process->out_events);
+    if (!try_machine()) {
+        memset(left, 0, frames * sizeof(float));
+        memset(right, 0, frames * sizeof(float));
+        return CLAP_PROCESS_CONTINUE;
+    }
     if (tracker->mix_dirty) {apply_mix(tracker, (int) frames);}
-    if (tracker->pending_ready) {
-        uint8_t *module = tracker->pending_module;
-        const uint32_t module_len = tracker->pending_len;
-        tracker->pending_module = NULL;
-        tracker->pending_ready = 0;
-        if (tracker->ready) {swap_module(tracker, module, module_len);} else {free(module);}
-    }
-    if (tracker->reload_pending) {
-        tracker->reload_pending = 0;
-        if (tracker->ready) {tracker->ready = start_module(tracker);}
-    }
     while (tracker->edit_read != tracker->edit_write) {
         const MachineEdit *edit = &tracker->machine_edits[tracker->edit_read % MACHINE_EDITS];
         if (tracker->ready) {
@@ -752,6 +758,7 @@ static clap_process_status tracker_process(const clap_plugin_t *plugin, const cl
         tracker->playing = 0;
         memset(left, 0, frames * sizeof(float));
         memset(right, 0, frames * sizeof(float));
+        leave_machine();
         return CLAP_PROCESS_CONTINUE;
     }
     const int has_tempo = (transport->flags & CLAP_TRANSPORT_HAS_TEMPO) != 0 && transport->tempo > 0.0;
@@ -776,6 +783,7 @@ static clap_process_status tracker_process(const clap_plugin_t *plugin, const cl
         frame = until;
     }
     tracker->expected_beats = start + (tempo * frames + tempo_inc * frames * frames * 0.5) / (60.0 * tracker->sample_rate);
+    leave_machine();
     return CLAP_PROCESS_CONTINUE;
 }
 
@@ -853,7 +861,10 @@ static void params_flush(const clap_plugin_t *plugin, const clap_input_events_t 
     drain_out_events(tracker, out);
     const uint32_t count = in->size(in);
     for (uint32_t index = 0; index < count; index++) {handle_event(tracker, in->get(in, index));}
-    if (tracker->mix_dirty && tracker->ready) {apply_mix(tracker, 0);}
+    if (tracker->mix_dirty && try_machine()) {
+        if (tracker->ready) {apply_mix(tracker, 0);}
+        leave_machine();
+    }
 }
 
 static const clap_plugin_params_t params = {
@@ -960,7 +971,11 @@ static bool state_load(const clap_plugin_t *plugin, const clap_istream_t *stream
         tracker->values[index] = fmin(Params[index].max, fmax(Params[index].min, values[index]));
     }
     tracker->mix_dirty = 1;
-    return swap_module(tracker, module, module_len);
+    take_machine();
+    const bool started = swap_module(tracker, module, module_len);
+    leave_machine();
+    if (tracker->host_params != NULL) {tracker->host_params->rescan(tracker->host, CLAP_PARAM_RESCAN_VALUES);}
+    return started;
 }
 
 static const clap_plugin_state_t state = {.save = state_save, .load = state_load};
@@ -1035,29 +1050,8 @@ static void page_param(Tracker *tracker, uint16_t type, const uint8_t *bytes, ui
     if (tracker->host_params != NULL) {tracker->host_params->request_flush(tracker->host);}
 }
 
-static bool webview_receive(const clap_plugin_t *plugin, const void *buffer, uint32_t size) {
-    Tracker *tracker = (Tracker *) plugin->plugin_data;
-    const uint8_t *bytes = (const uint8_t *) buffer;
-    if (size < 1 || tracker->host_webview == NULL) {return false;}
+static bool page_edit(Tracker *tracker, const uint8_t *bytes, uint32_t size) {
     switch (bytes[0]) {
-        case PAGE_POLL:
-            send_status(tracker);
-            return true;
-        case PAGE_MODULE_REQUEST:
-            send_module(tracker);
-            return true;
-        case PAGE_LOAD: {
-            const uint32_t module_len = size - 4;
-            if (size < 4 + 1084 || module_len > MODULE_MAX_BYTES || tracker->pending_ready) {return false;}
-            uint8_t *module = (uint8_t *) malloc(module_len);
-            if (module == NULL) {return false;}
-            memcpy(module, bytes + 4, module_len);
-            tracker->pending_module = module;
-            tracker->pending_len = module_len;
-            tracker->pending_ready = 1;
-            if (tracker->host_state != NULL) {tracker->host_state->mark_dirty(tracker->host);}
-            return true;
-        }
         case PAGE_SET_PATTERN:
             return size >= 3 && edit_table(tracker, bytes[1], bytes[2]);
         case PAGE_INSERT_PATTERN:
@@ -1068,6 +1062,40 @@ static bool webview_receive(const clap_plugin_t *plugin, const void *buffer, uin
             return size >= 34 && edit_sample_header(tracker, bytes[1], bytes + 4);
         case PAGE_SET_SAMPLE:
             return size >= 34 && edit_sample(tracker, bytes[1], bytes + 4, bytes + 34, size - 34);
+        default:
+            return false;
+    }
+}
+
+static bool webview_receive(const clap_plugin_t *plugin, const void *buffer, uint32_t size) {
+    Tracker *tracker = (Tracker *) plugin->plugin_data;
+    const uint8_t *bytes = (const uint8_t *) buffer;
+    if (size < 1 || tracker->host_webview == NULL) {return false;}
+    if (bytes[0] >= PAGE_SET_PATTERN && bytes[0] <= PAGE_SET_SAMPLE) {
+        take_machine();
+        const bool edited = page_edit(tracker, bytes, size);
+        leave_machine();
+        return edited;
+    }
+    switch (bytes[0]) {
+        case PAGE_POLL:
+            send_status(tracker);
+            return true;
+        case PAGE_MODULE_REQUEST:
+            send_module(tracker);
+            return true;
+        case PAGE_LOAD: {
+            const uint32_t module_len = size - 4;
+            if (size < 4 + 1084 || module_len > MODULE_MAX_BYTES) {return false;}
+            uint8_t *module = (uint8_t *) malloc(module_len);
+            if (module == NULL) {return false;}
+            memcpy(module, bytes + 4, module_len);
+            take_machine();
+            const bool started = swap_module(tracker, module, module_len);
+            leave_machine();
+            if (started && tracker->host_state != NULL) {tracker->host_state->mark_dirty(tracker->host);}
+            return started;
+        }
         case PAGE_PARAM_BEGIN:
             page_param(tracker, CLAP_EVENT_PARAM_GESTURE_BEGIN, bytes, size);
             return true;

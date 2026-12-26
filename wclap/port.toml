@@ -1,0 +1,64 @@
+title = "ProTracker"
+description = "The original ProTracker 2.3A playroutine on an emulated Amiga, locked to the project's tempo and position"
+authors = ["André Michelle"]
+license = "MIT"
+homepage = "https://github.com/andremichelle/ProTracker"
+notice = "The plugin and its page are MIT, but the page contains libraries under the AGPL-3.0-or-later: that licence applies to the page as a whole."
+
+[upstream]
+repository = "https://github.com/andremichelle/ProTracker"
+commit = "95f93f223ef482abb314ad259240753bcd1b7eba"
+changes = "Built with threads for hosts that run the audio on a thread of its own, which no longer loads modules."
+
+[[component]]
+name = "Musashi"
+license = "MIT"
+url = "https://github.com/kstenerud/Musashi"
+copyright = ["Copyright © 1998-2001 Karl Stenerud"]
+paths = ["emu/musashi"]
+notice = ["emu/musashi/readme.txt:29-47"]
+
+[[component]]
+name = "ProTracker 2.3A playroutine"
+license = "LicenseRef-Public-Domain"
+copyright = ["Peter \"CRAYON\" Hanning / Mushroom Studios 1992"]
+note = "released as public domain with ProTracker 2.3A"
+paths = ["assets/ptplay"]
+notice = ["emu/pt/PT-CIAPlay.s:1-5", "README.md:160-164"]
+
+[[component]]
+name = "Example modules by JAM: 8bit castle, heatwave cruise, Highway Encounter"
+kind = "samples"
+license = "LicenseRef-Public-Domain"
+url = "https://modarchive.org/index.php?request=view_by_moduleid&query=195782"
+note = "public domain on The Mod Archive, 195782, 208535 and 211660"
+paths = ["wclap/mods/8bit_castle.mod", "wclap/mods/jam_-_heatwave_cruise.mod", "wclap/mods/jam_-_highway_encounter.mod"]
+notice = ["README.md:168-168"]
+
+[[component]]
+name = "Example module by Katie Cadet: DancinOnAmiga"
+kind = "samples"
+license = "LicenseRef-Public-Domain"
+url = "https://modarchive.org/index.php?request=view_by_moduleid&query=175731"
+note = "public domain on The Mod Archive"
+paths = ["wclap/mods/kc-dancinonamiga.mod"]
+notice = ["README.md:168-168"]
+
+[[component]]
+name = "openDAW libraries"
+license = "AGPL-3.0-or-later"
+url = "https://github.com/andremichelle/openDAW"
+revision = "@opendaw/lib-dom 0.0.91, lib-jsx 0.0.93, lib-runtime 0.0.87, lib-std 0.0.86, studio-enums 0.1.4"
+copyright = ["André Michelle"]
+note = "in the page"
+paths = ["wclap/commons/page/node_modules/@opendaw"]
+notice = ["wclap/commons/page/node_modules/@opendaw/lib-std/LICENSE"]
+
+[[component]]
+name = "Vite"
+license = "MIT"
+url = "https://github.com/vitejs/vite"
+revision = "8.3.3"
+note = "its module preload code is in the page"
+paths = ["wclap/commons/page/node_modules/vite"]
+notice = ["wclap/commons/page/node_modules/vite/LICENSE.md:1-30"]
